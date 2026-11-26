@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pickle
 import os
+import re
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
@@ -15,6 +16,28 @@ class_flag = False
 def get_quarter(month):
     if pd.notnull(month):
         return ((month - 1) // 3) + 1
+    else:
+        return np.nan
+
+
+# Function to get the deal amount ($, € or £) from the news headline
+def get_news_amount(news):
+    if pd.isnull(news):
+        return np.nan
+    match = re.search(r'[\$€£]\s?([\d\.,]+)\s*(billion|bn|million|mln|m|b)?', str(news), re.IGNORECASE)
+    if match is None:
+        return np.nan
+    try:
+        amount = float(match.group(1).replace(',', ''))
+    except ValueError:
+        return np.nan
+    unit = str(match.group(2)).lower()
+    if unit.startswith('b'):
+        return amount * 1e9
+    elif unit.startswith('m'):
+        return amount * 1e6
+    elif amount > 100000:
+        return amount
     else:
         return np.nan
 
@@ -75,6 +98,12 @@ def load_and_merge_data(acquisitions_file, acquiring_file, acquired_file, founde
         merged_df['Deal announced on'] = pd.to_datetime(merged_df['Deal announced on'], errors='coerce')
         merged_df['acquisition_year'] = merged_df['Deal announced on'].dt.year
         merged_df['acquisition_month'] = merged_df['Deal announced on'].dt.month
+
+        # Extract deal amount from news headline
+        merged_df['news_amount'] = merged_df['News'].apply(get_news_amount)
+        merged_df['news_has_amount'] = merged_df['news_amount'].notnull().astype(int)
+        merged_df['news_has_billion'] = merged_df['News'].astype(str).str.contains('billion', case=False).astype(int)
+        merged_df['news_amount'] = np.log10(merged_df['news_amount']).fillna(0)
 
         duplicate_columns = ['Acquiring Company_Acquirer', 'Acquired by', 'Deal announced on', 'Company', 'Companies']
         merged_df.drop(columns=[col for col in duplicate_columns if col in merged_df.columns], inplace=True)
@@ -143,7 +172,7 @@ def preprocess_data(merged_df):
 
         merged_df.columns = [col.strip().lower().replace(' ', '_') for col in merged_df.columns]
 
-        dropped_columns = ['acquisitions_id', 'acquisition_profile', 'news', 'news_link', 'crunchbase_profile', 'image',
+        dropped_columns = ['acquisitions_id', 'acquisition_profile', 'news_link', 'crunchbase_profile', 'image',
                            'tagline', 'founders', 'board_members', 'address_(hq)', 'description', 'homepage', 'twitter',
                            'api',
                            'crunchbase_profile_acquired', 'image_acquired', 'tagline_acquired', 'address_(hq)_acquired',
@@ -203,12 +232,15 @@ def run_all_models(final_df):
         poly = pickle.load(open('saved_preprocessors/polynomial_transformer.pkl', 'rb'))
         cls_selector = pickle.load(open('saved_preprocessors/classification_selector.pkl', 'rb'))
         label_encoder = pickle.load(open('saved_preprocessors/label_encoder.pkl', 'rb'))
+        outlier_thresholds = pickle.load(open('saved_preprocessors/outlier_thresholds.pkl', 'rb'))
+        log_low = np.log1p(outlier_thresholds['q_low'])
+        log_high = np.log1p(outlier_thresholds['q_high'])
 
         # Prepare data
         X_regress = final_df.drop(['price', 'deal_size'], axis=1, errors='ignore')
         X_class = final_df.drop(['price', 'deal_size'], axis=1, errors='ignore')
         y_regress = final_df['price'] if 'price' in final_df.columns else None
-        y_regress = y_regress.iloc[:, [0]]
+        y_regress = y_regress.iloc[:, 1]  # second 'price' column is the real price, the first one is scaled
         y_class = final_df['deal_size'] if 'deal_size' in final_df.columns else None
 
         # Initialize results
@@ -219,12 +251,12 @@ def run_all_models(final_df):
         if not class_flag:
             regression_models = [
                 ('linear_regression', selector_regression, lambda x: np.expm1(x)),
-                ('polynomial_regression', selector_regression, lambda x: np.expm1(x), poly),
-                ('random_forest_regressor', selector_general, lambda x: x),
-                ('xgboost_regressor', selector_general, lambda x: x),
-                ('ridge_regression', selector_ridge, lambda x: x),
-                ('best_random_forest_regressor', selector_general, lambda x: x),
-                ('stacking_regressor', selector_stacking, lambda x: x)
+                ('polynomial_regression', selector_regression, lambda x: np.expm1(np.clip(x, log_low, log_high)), poly),
+                ('random_forest_regressor', selector_general, lambda x: np.expm1(x)),
+                ('xgboost_regressor', selector_general, lambda x: np.expm1(x)),
+                ('ridge_regression', selector_ridge, lambda x: np.expm1(x)),
+                ('best_random_forest_regressor', selector_general, lambda x: np.expm1(x)),
+                ('stacking_regressor', selector_stacking, lambda x: np.expm1(x))
             ]
             print("\n=== REGRESSION MODELS ===")
             print(f"{'Model':<30} {'MSE':<10} {'R²':<10}")
@@ -257,7 +289,9 @@ def run_all_models(final_df):
                 'best_decision_tree',
                 'best_random_forest_classifier',
                 'stacking_classifier',
-                'voting_classifier'
+                'voting_classifier',
+                'best_gradient_boosting',
+                'ordinal_gradient_boosting'
             ]
             print("\n=== CLASSIFICATION MODELS ===")
             print(f"{'Model':<30} {'Accuracy':<10}")
@@ -268,6 +302,9 @@ def run_all_models(final_df):
                     model = pickle.load(open(f'saved_models/{model_name}.pkl', 'rb'))
                     X_selected = cls_selector.transform(X_class)
                     pred_encoded = model.predict(X_selected)
+                    if model_name == 'ordinal_gradient_boosting':
+                        # The ordinal model predicts a number, round it to the nearest class
+                        pred_encoded = np.clip(np.rint(pred_encoded), 0, 2).astype(int)
                     pred = label_encoder.inverse_transform(pred_encoded)
                     predictions[f'{model_name}_Deal_Size'] = pred
                     if y_class is not None and not y_class.isna().all():
@@ -324,6 +361,7 @@ def make_predictions(acquisitions_file, acquiring_file, acquired_file, founders_
 
 if __name__ == "__main__":
     acquisitions_file = "Acquisitions class.csv"
+    regression_file = "Acquisitions.csv"
     acquiring_file = "Acquiring Tech Companies.csv"
     acquired_file = "Acquired Tech Companies.csv"
     founders_file = "Founders and Board Members.csv"
@@ -334,4 +372,4 @@ if __name__ == "__main__":
         make_predictions(acquisitions_file, acquiring_file, acquired_file, founders_file, acquisitions_file)
     else:
         class_flag = False
-        make_predictions(acquisitions_file, acquiring_file, acquired_file, founders_file)
+        make_predictions(regression_file, acquiring_file, acquired_file, founders_file)

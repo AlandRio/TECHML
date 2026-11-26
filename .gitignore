@@ -1,0 +1,15 @@
+# Commit message draft (not part of the project)
+commit_message.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Files produced by Claude while working on the project
+Claude outputs/
+
+# OS files
+Thumbs.db
+.DS_Store

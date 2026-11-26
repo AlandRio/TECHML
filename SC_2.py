@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import pickle
 import os
+import re
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.neighbors import KNeighborsClassifier
@@ -12,7 +13,7 @@ from sklearn.linear_model import LinearRegression, LogisticRegression, Ridge
 from sklearn.feature_selection import VarianceThreshold, f_classif, SelectKBest, f_regression
 import matplotlib.pyplot as plt
 from sklearn.ensemble import RandomForestRegressor, StackingRegressor, RandomForestClassifier, StackingClassifier, \
-    VotingClassifier
+    VotingClassifier, HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.model_selection import GridSearchCV
 from sklearn.metrics import mean_squared_error, r2_score, accuracy_score
 import xgboost as xgb
@@ -22,6 +23,28 @@ from sklearn.tree import DecisionTreeClassifier
 # Create directory for saved models and preprocessors
 os.makedirs('saved_models', exist_ok=True)
 os.makedirs('saved_preprocessors', exist_ok=True)
+
+# Function to get the deal amount ($, € or £) from the news headline
+def get_news_amount(news):
+    if pd.isnull(news):
+        return np.nan
+    match = re.search(r'[\$€£]\s?([\d\.,]+)\s*(billion|bn|million|mln|m|b)?', str(news), re.IGNORECASE)
+    if match is None:
+        return np.nan
+    try:
+        amount = float(match.group(1).replace(',', ''))
+    except ValueError:
+        return np.nan
+    unit = str(match.group(2)).lower()
+    if unit.startswith('b'):
+        return amount * 1e9
+    elif unit.startswith('m'):
+        return amount * 1e6
+    elif amount > 100000:
+        return amount
+    else:
+        return np.nan
+
 
 # Read the CSV files
 acquisitions_df = pd.read_csv("Acquisitions.csv")
@@ -76,6 +99,12 @@ merged_df['Deal announced on'] = pd.to_datetime(merged_df['Deal announced on'], 
 merged_df['acquisition_year'] = merged_df['Deal announced on'].dt.year
 merged_df['acquisition_month'] = merged_df['Deal announced on'].dt.month
 
+# Extract deal amount from news headline
+merged_df['news_amount'] = merged_df['News'].apply(get_news_amount)
+merged_df['news_has_amount'] = merged_df['news_amount'].notnull().astype(int)
+merged_df['news_has_billion'] = merged_df['News'].astype(str).str.contains('billion', case=False).astype(int)
+merged_df['news_amount'] = np.log10(merged_df['news_amount']).fillna(0)
+
 # Dropping Duplicate columns
 duplicate_columns = ['Acquiring Company_Acquirer', 'Acquired by', 'Acquiring Company_Acquirer', 'Deal announced on',
                      'Company', 'Companies']
@@ -126,7 +155,7 @@ with open('saved_preprocessors/polynomial_transformer.pkl', 'wb') as f:
 
 # Mode fill
 for col, val in fill_values['mode'].items():
-    merged_df[col].fillna(val, inplace=True)
+    merged_df[col] = merged_df[col].fillna(val)
 
 # Mean fill + replace zeros with mean
 for col, val in fill_values['mean'].items():
@@ -134,20 +163,20 @@ for col, val in fill_values['mean'].items():
 
 # Zero fill
 for col in fill_values['zero']:
-    merged_df[col].fillna(0, inplace=True)
+    merged_df[col] = merged_df[col].fillna(0)
 
     # Empty string fill
 for col in fill_values['empty_string']:
-    merged_df[col].fillna("", inplace=True)
+    merged_df[col] = merged_df[col].fillna("")
 
 # "Nothing" fill
 for col in fill_values['nothing_string']:
-    merged_df[col].fillna("Nothing", inplace=True)
+    merged_df[col] = merged_df[col].fillna("Nothing")
 
 
 # Convert column names to lowercase and replace spaces with underscores
 merged_df.columns = [col.strip().lower().replace(' ', '_') for col in merged_df.columns]
-dropped_columns = ['acquisitions_id', 'acquisition_profile', 'news',
+dropped_columns = ['acquisitions_id', 'acquisition_profile',
                    'news_link', 'crunchbase_profile', 'image', 'tagline', 'founders', 'board_members',
                    'address_(hq)', 'description', 'homepage', 'twitter', 'api',
                    'crunchbase_profile_acquired', 'image_acquired',
@@ -182,12 +211,13 @@ pickle.dump(merged_df, open('saved_preprocessors/feature_engineered_data.pkl', '
 numeric_columns = ["price", "number_of_employees_(year_of_last_update)", "total_funding_($)", "number_of_acquisitions",
                    "year_founded_acquired", "founders_count", "acquisition_year", "acquisition_month",
                    "year_of_acquisition_announcement", "ipo", "number_of_employees", "year_founded", 'acquired_age',
-                   "acquisition_quarter", 'funding_per_employee', 'acquisitions_per_year']
+                   "acquisition_quarter", 'funding_per_employee', 'acquisitions_per_year',
+                   'news_amount', 'news_has_amount', 'news_has_billion', 'acquirer_age']
 
-categorical_columns = ['status', 'terms']
+categorical_columns = ['status', 'terms', 'acquiring_company']
 
-string_columns = [col for col in merged_df.columns if
-                  col not in categorical_columns and col not in numeric_columns and col not in ["deal_size"]]
+# Only keep useful text columns (company names, cities, etc. were only adding noise)
+string_columns = ['market_categories_acquired', 'news']
 print(f"All columns= {numeric_columns, categorical_columns, string_columns}")
 
 # Save column categories
@@ -217,7 +247,7 @@ merged_df[string_columns] = merged_df[string_columns].astype(str)
 
 vectorized_parts = []
 for col in string_columns:
-    vectorizer = TfidfVectorizer(max_features=500)
+    vectorizer = TfidfVectorizer(max_features=50)
     vectorizer.fit(merged_df[col])
     X = vectorizer.transform(merged_df[col])
 
@@ -289,7 +319,7 @@ final_selected_features = [col for col in selected_features if col not in drop_c
 pickle.dump(final_selected_features, open('saved_preprocessors/final_selected_features.pkl', 'wb'))
 
 X_regress = final_df.copy()
-Y_regress = final_df['price']
+Y_regress = merged_df['price']  # real price in dollars (final_df['price'] is the scaled one)
 X_regress = X_regress.drop(['price', 'deal_size'], axis=1)
 
 X_class = final_df.copy()
@@ -350,8 +380,8 @@ X_test_poly = poly.transform(X_test_selected)
 # Save the polynomial transformer
 pickle.dump(poly, open('saved_preprocessors/polynomial_transformer.pkl', 'wb'))
 
-# Train polynomial regression model
-poly_model = LinearRegression()
+# Train polynomial regression model (Ridge keeps the squared features from exploding)
+poly_model = Ridge(alpha=100.0)
 poly_model.fit(X_train_poly, y_train_log)
 
 # Save the polynomial regression model
@@ -359,6 +389,8 @@ pickle.dump(poly_model, open('saved_models/polynomial_regression.pkl', 'wb'))
 
 # Predict
 y_pred_log = poly_model.predict(X_test_poly)
+# Keep predictions inside the training price range so expm1 doesn't explode
+y_pred_log = np.clip(y_pred_log, np.log1p(q_low), np.log1p(q_high))
 y_pred = np.expm1(y_pred_log)
 
 # Evaluate
@@ -369,9 +401,9 @@ print("Mean Squared Error:", mse)
 print("R² Score:", r2)
 
 
-# General Feature Selection for ensemble models
+# General Feature Selection for ensemble models (all models are trained on log price, like linear regression)
 selector_general = SelectKBest(score_func=f_regression, k=40)
-selector_general.fit(X_train_reg, y_train_reg)
+selector_general.fit(X_train_reg, y_train_log)
 X_train_general = selector_general.transform(X_train_reg)
 X_test_general = selector_general.transform(X_test_reg)
 
@@ -380,23 +412,23 @@ pickle.dump(selector_general, open('saved_preprocessors/selector_general.pkl', '
 
 # Train Random Forest model
 rf = RandomForestRegressor(n_estimators=100, random_state=44)
-rf.fit(X_train_general, y_train_reg)
-y_pred_rf = rf.predict(X_test_general)
+rf.fit(X_train_general, y_train_log)
+y_pred_rf = np.expm1(rf.predict(X_test_general))
 
 # Save Random Forest model
 pickle.dump(rf, open('saved_models/random_forest_regressor.pkl', 'wb'))
 
 # Train XGBoost model
 xgb_model = xgb.XGBRegressor(objective='reg:squarederror', n_estimators=100, random_state=42)
-xgb_model.fit(X_train_general, y_train_reg)
-y_pred_xgb = xgb_model.predict(X_test_general)
+xgb_model.fit(X_train_general, y_train_log)
+y_pred_xgb = np.expm1(xgb_model.predict(X_test_general))
 
 # Save XGBoost model
 pickle.dump(xgb_model, open('saved_models/xgboost_regressor.pkl', 'wb'))
 
 # Feature selection for Ridge
 selector_ridge = SelectKBest(score_func=f_regression, k=100)
-selector_ridge.fit(X_train_reg, y_train_reg)
+selector_ridge.fit(X_train_reg, y_train_log)
 X_train_ridge = selector_ridge.transform(X_train_reg)
 X_test_ridge = selector_ridge.transform(X_test_reg)
 
@@ -405,28 +437,28 @@ pickle.dump(selector_ridge, open('saved_preprocessors/selector_ridge.pkl', 'wb')
 
 # Train Ridge model
 ridge_model = Ridge(alpha=1.0)
-ridge_model.fit(X_train_ridge, y_train_reg)
+ridge_model.fit(X_train_ridge, y_train_log)
 
 # Save Ridge model
 pickle.dump(ridge_model, open('saved_models/ridge_regression.pkl', 'wb'))
 
-y_pred_ridge = ridge_model.predict(X_test_ridge)
+y_pred_ridge = np.expm1(ridge_model.predict(X_test_ridge))
 
 
 # Best params for Random Forest via GridSearch
 param_grid = {'n_estimators': [100, 200], 'max_depth': [None, 10, 20]}
 grid_search_rf = GridSearchCV(estimator=rf, param_grid=param_grid, cv=3, scoring='neg_mean_squared_error', n_jobs=-1)
-grid_search_rf.fit(X_train_general, y_train_reg)
+grid_search_rf.fit(X_train_general, y_train_log)
 print(f"Best params for RandomForest: {grid_search_rf.best_params_}")
 
 # Save best Random Forest model
 best_rf = RandomForestRegressor(**grid_search_rf.best_params_, random_state=44)
-best_rf.fit(X_train_general, y_train_reg)
+best_rf.fit(X_train_general, y_train_log)
 pickle.dump(best_rf, open('saved_models/best_random_forest_regressor.pkl', 'wb'))
 
 # Feature Selection for Stacking
-selector_stacking = SelectKBest(score_func=f_regression, k=200)
-selector_stacking.fit(X_train_reg, y_train_reg)
+selector_stacking = SelectKBest(score_func=f_regression, k=100)
+selector_stacking.fit(X_train_reg, y_train_log)
 X_train_stacking = selector_stacking.transform(X_train_reg)
 X_test_stacking = selector_stacking.transform(X_test_reg)
 
@@ -446,13 +478,13 @@ estimators = [
 ]
 
 stacking_model = StackingRegressor(estimators=estimators, final_estimator=Ridge())
-stacking_model.fit(X_train_stacking, y_train_reg)
+stacking_model.fit(X_train_stacking, y_train_log)
 
 
 # Save stacking model
 pickle.dump(stacking_model, open('saved_models/stacking_regressor.pkl', 'wb'))
 
-y_pred_stacking = stacking_model.predict(X_test_stacking)
+y_pred_stacking = np.expm1(stacking_model.predict(X_test_stacking))
 print(f"RandomForest MSE: {mean_squared_error(y_test_reg, y_pred_rf)}, R2: {r2_score(y_test_reg, y_pred_rf)}")
 print(f"XGBoost MSE: {mean_squared_error(y_test_reg, y_pred_xgb)}, R2: {r2_score(y_test_reg, y_pred_xgb)}")
 print(f"Ridge MSE: {mean_squared_error(y_test_reg, y_pred_ridge)}, R2: {r2_score(y_test_reg, y_pred_ridge)}")
@@ -470,7 +502,7 @@ X_train_cls, X_test_cls, y_train_cls, y_test_cls = train_test_split(X_class, Y_c
                                                                     random_state=42, stratify=Y_class)
 
 # Feature selection for classification
-cls_selector = SelectKBest(score_func=f_classif, k=175)
+cls_selector = SelectKBest(score_func=f_classif, k=20)
 cls_selector.fit(X_train_cls, y_train_cls)
 X_train_cls_selected = cls_selector.transform(X_train_cls)
 X_test_cls_selected = cls_selector.transform(X_test_cls)
@@ -574,6 +606,29 @@ for n in [50, 100, 200]:
 # Save best random forest classifier model
 pickle.dump(best_rf_cls, open('saved_models/best_random_forest_classifier.pkl', 'wb'))
 
+# Train Gradient Boosting with Grid Search (tuned with cross validation on the training set only)
+print("\n--- Gradient Boosting ---")
+param_grid_gb = {'max_depth': [2, 3], 'learning_rate': [0.03, 0.1], 'max_iter': [100, 300]}
+grid_search_gb = GridSearchCV(HistGradientBoostingClassifier(random_state=42), param_grid_gb, cv=5, n_jobs=-1)
+grid_search_gb.fit(X_train_cls_selected, y_train_cls)
+best_gb = grid_search_gb.best_estimator_
+gb_accuracy = accuracy_score(y_test_cls, best_gb.predict(X_test_cls_selected))
+print(f"Best params: {grid_search_gb.best_params_} -> Accuracy: {gb_accuracy:.4f}")
+
+# Save best gradient boosting model
+pickle.dump(best_gb, open('saved_models/best_gradient_boosting.pkl', 'wb'))
+
+# Ordinal model: the classes are ordered (after label encoding Large=0, Medium=1, Small=2),
+# so predict the class number with a regressor and round it to the nearest class
+print("\n--- Ordinal Gradient Boosting ---")
+ordinal_model = HistGradientBoostingRegressor(max_depth=3, learning_rate=0.05, max_iter=200, random_state=42)
+ordinal_model.fit(X_train_cls_selected, y_train_cls)
+ordinal_preds = np.clip(np.rint(ordinal_model.predict(X_test_cls_selected)), 0, 2).astype(int)
+print(f"Accuracy: {accuracy_score(y_test_cls, ordinal_preds):.4f}")
+
+# Save ordinal model
+pickle.dump(ordinal_model, open('saved_models/ordinal_gradient_boosting.pkl', 'wb'))
+
 # Create dictionary of best models
 models = {
     "Logistic Regression": best_lr,
@@ -581,7 +636,8 @@ models = {
     "Poly SVM": best_psvm,
     "KNN": best_knn,
     "Decision Tree": best_dt,
-    "Random Forest": best_rf_cls
+    "Random Forest": best_rf_cls,
+    "Gradient Boosting": best_gb
 }
 
 # Create and train Stacking Classifier
@@ -591,7 +647,8 @@ stacking_clf = StackingClassifier(
         ('Linear SVM', models["Linear SVM"]),
         ('KNN', models["KNN"]),
         ('Decision Tree', models["Decision Tree"]),
-        ('Random Forest', models["Random Forest"])
+        ('Random Forest', models["Random Forest"]),
+        ('Gradient Boosting', models["Gradient Boosting"])
     ],
     final_estimator=LogisticRegression(),
     cv=5
@@ -611,7 +668,8 @@ voting_clf = VotingClassifier(
         ('Linear SVM', models["Linear SVM"]),
         ('KNN', models["KNN"]),
         ('Decision Tree', models["Decision Tree"]),
-        ('Random Forest', models["Random Forest"])
+        ('Random Forest', models["Random Forest"]),
+        ('Gradient Boosting', models["Gradient Boosting"])
     ],
     voting='soft'
 )
